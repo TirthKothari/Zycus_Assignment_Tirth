@@ -1,0 +1,5 @@
+streamlit
+python-dotenv
+openai
+scikit-learn
+pandas

@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+cache.json
+conversations.jsonl
+*.db
+.DS_Store

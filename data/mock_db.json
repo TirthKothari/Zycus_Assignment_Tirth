@@ -1,0 +1,43 @@
+{
+  "users": {
+    "amit.s": {
+      "name": "Amit S.",
+      "department": "Engineering"
+    },
+    "neha.r": {
+      "name": "Neha R.",
+      "department": "Finance"
+    },
+    "rahul.m": {
+      "name": "Rahul M.",
+      "department": "Sales"
+    },
+    "sana.k": {
+      "name": "Sana K.",
+      "department": "HR"
+    },
+    "vikram.p": {
+      "name": "Vikram P.",
+      "department": "Engineering"
+    },
+    "divya.n": {
+      "name": "Divya N.",
+      "department": "Marketing"
+    },
+    "arjun.t": {
+      "name": "Arjun T.",
+      "department": "Operations"
+    }
+  },
+  "open_tickets": [
+    {
+      "ticket_id": "INC-1042",
+      "user": "rahul.m",
+      "category": "Email > Outlook",
+      "priority": "Medium",
+      "summary": "Outlook not syncing",
+      "status": "Open",
+      "created_at": "yesterday"
+    }
+  ]
+}

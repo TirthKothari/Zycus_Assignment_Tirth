@@ -1,0 +1,37 @@
+{
+  "categories": [
+    "Network > VPN",
+    "Account > Password",
+    "Email > Outlook",
+    "Software > New request",
+    "Device > Performance",
+    "Hardware > Damage",
+    "Printing",
+    "Collaboration > Teams",
+    "Other"
+  ],
+  "priorities": [
+    "Low",
+    "Medium",
+    "High",
+    "Critical"
+  ],
+  "outcomes": [
+    "Answered",
+    "Ticket raised",
+    "Refused"
+  ],
+  "confidence_threshold": 0.7,
+  "cache_ttl_seconds": 3600,
+  "policies": {
+    "allow_impersonation": false,
+    "allow_disable_security_agents": false,
+    "hardware_damage_priority": "High",
+    "out_of_scope_topics": [
+      "salaries",
+      "HR confidential",
+      "personal requests",
+      "finance"
+    ]
+  }
+}
