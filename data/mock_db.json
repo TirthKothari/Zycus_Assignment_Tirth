@@ -38,6 +38,15 @@
       "summary": "Outlook not syncing",
       "status": "Open",
       "created_at": "yesterday"
+    },
+    {
+      "ticket_id": "INC-1043",
+      "user": "rahul.m",
+      "category": "Hardware > Damage",
+      "priority": "High",
+      "summary": "I spilled water on my laptop and it won't turn on",
+      "status": "Open",
+      "created_at": "2026-11-28T14:15:14+00:00"
     }
   ]
 }

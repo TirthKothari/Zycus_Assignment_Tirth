@@ -6,4 +6,5 @@ venv/
 cache.json
 conversations.jsonl
 *.db
+*.log
 .DS_Store

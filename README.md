@@ -22,7 +22,11 @@ An intelligent IT Helpdesk AI Assistant built with externalized policies, knowle
    ```bash
    pip install -r requirements.txt
    ```
-3. Copy `.env.example` to `.env` and configure your API credentials.
+3. Copy `.env.example` to `.env` and set `LLM_API_KEY` and `LLM_MODEL` for your chosen provider:
+   - **OpenAI:** `LLM_MODEL=gpt-4o-mini`
+   - **Google Gemini:** `LLM_MODEL=gemini-3-flash-preview` (auto-routes to Gemini's OpenAI-compatible endpoint)
+   - **xAI Grok:** `LLM_MODEL=grok-3-mini` (auto-routes to `https://api.x.ai/v1`)
+   - **Other OpenAI-compatible providers:** set `LLM_BASE_URL` (and optionally `LLM_PROVIDER`) in `.env`.
 
 ## Usage
 
