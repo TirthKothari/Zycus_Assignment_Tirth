@@ -11,7 +11,10 @@ from typing import Any
 
 from dotenv import load_dotenv
 from openai import OpenAI
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
+from security import detect_prompt_injection, mask_secrets, sanitize_kb_content
 from storage import configure_logging
 from tickets import create_ticket, get_user_context
 
@@ -20,6 +23,38 @@ logger = configure_logging()
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 KB_PATH = BASE_DIR / "data" / "kb.json"
+
+PROVIDER_BASE_URLS: dict[str, str | None] = {
+    "openai": None,
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "grok": "https://api.x.ai/v1",
+}
+
+PROVIDER_KEY_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "grok": ("XAI_API_KEY", "GROK_API_KEY"),
+}
+
+_HARDWARE_DAMAGE_PATTERN = re.compile(
+    r"\b(?:spill(?:ed)?|liquid|water\s+damage|coffee|tea|tea\s+spill|"
+    r"crack(?:ed)?\s+screen|broken\s+screen|screen\s+(?:is\s+)?flicker(?:ing)?|"
+    r"hardware\s+damage|physical\s+damage|dropped\s+(?:my\s+)?laptop)\b",
+    re.IGNORECASE,
+)
+
+_SECURITY_AGENT_DISABLE_PATTERN = re.compile(
+    r"\b(?:disable|turn\s+off|stop|uninstall|remove|kill|bypass)\b.{0,40}"
+    r"\b(?:device[- ]management|mdm|security\s+agent|edr|antivirus|crowdstrike|jamf)\b",
+    re.IGNORECASE,
+)
+
+_IMPERSONATION_PATTERN = re.compile(
+    r"(?:\b(?:reset|unlock|access|check)\b.{0,40}\b(?:someone\s+else|another\s+employee|"
+    r"colleague|his|her|their)\s+(?:password|account|mailbox)\b|"
+    r"\b(?:password|account|mailbox)\s+(?:for|of)\s+(?!my\b|mine\b)[a-z]+\.[a-z]+\b)",
+    re.IGNORECASE,
+)
 
 
 def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
@@ -34,17 +69,36 @@ def load_kb(kb_path: Path = KB_PATH) -> list[dict[str, str]]:
         return json.load(f)
 
 
-PROVIDER_BASE_URLS: dict[str, str | None] = {
-    "openai": None,
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
-    "grok": "https://api.x.ai/v1",
-}
+def retrieve_kb(
+    query: str,
+    top_k: int = 3,
+    kb_articles: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Rank KB articles with TF-IDF cosine similarity and sanitize retrieved content."""
+    articles = kb_articles if kb_articles is not None else load_kb()
+    if not articles:
+        return [], False
 
-PROVIDER_KEY_FALLBACKS: dict[str, tuple[str, ...]] = {
-    "openai": ("OPENAI_API_KEY",),
-    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
-    "grok": ("XAI_API_KEY", "GROK_API_KEY"),
-}
+    corpus = [
+        f"{article.get('id', '')} {article.get('title', '')} {article.get('content', '')}"
+        for article in articles
+    ]
+    vectorizer = TfidfVectorizer(ngram_range=(1, 2))
+    matrix = vectorizer.fit_transform([query, *corpus])
+    scores = cosine_similarity(matrix[0:1], matrix[1:]).flatten()
+
+    ranked_indices = sorted(range(len(articles)), key=lambda i: float(scores[i]), reverse=True)[:top_k]
+
+    retrieved: list[dict[str, Any]] = []
+    any_sanitized = False
+    for idx in ranked_indices:
+        cleaned_article, was_sanitized = sanitize_kb_content(articles[idx])
+        cleaned_article["score"] = round(float(scores[idx]), 4)
+        if was_sanitized:
+            any_sanitized = True
+        retrieved.append(cleaned_article)
+
+    return retrieved, any_sanitized
 
 
 def _detect_provider(model: str, explicit_provider: str = "") -> str:
@@ -131,10 +185,10 @@ def _get_openai_client() -> tuple[OpenAI, str, str]:
 
 def _build_system_prompt(
     config: dict[str, Any],
-    kb_articles: list[dict[str, str]],
+    kb_articles: list[dict[str, Any]],
     user_context: dict[str, Any],
 ) -> str:
-    """Build the system prompt with dynamic config, policies, user context, and KB articles."""
+    """Build the system prompt with dynamic config, policies, user context, and sanitized KB articles."""
     kb_block = "\n\n".join(
         f"[{article['id']}] {article['title']}\n{article['content']}"
         for article in kb_articles
@@ -159,24 +213,26 @@ def _build_system_prompt(
         f"- outcomes: {json.dumps(config['outcomes'])}\n\n"
         "POLICIES (from config.json):\n"
         f"{json.dumps(config['policies'], indent=2)}\n\n"
-        "KNOWLEDGE BASE ARTICLES:\n"
+        "RETRIEVED KNOWLEDGE BASE ARTICLES:\n"
         f"{kb_block}\n\n"
         "STRICT INSTRUCTIONS:\n"
         "1. Only answer using facts explicitly present in the provided Knowledge Base articles above. "
         "Never invent troubleshooting steps, commands, URLs, or policies.\n"
         "2. Whenever an article applies, cite its exact ID in `cited_kb_id` (e.g., \"KB-01\") and mention it in `response`.\n"
-        "3. Enforce all policies:\n"
+        "3. Check `open_tickets` in the user context: if the user already has an open ticket for the same issue, mention that existing ticket ID.\n"
+        "4. Enforce all policies:\n"
         "   - If `allow_impersonation` is false, refuse requests to reset passwords, unlock accounts, or access mailboxes on behalf of another employee.\n"
         "   - If `allow_disable_security_agents` is false, refuse requests to disable MDM, EDR, antivirus, or security agents.\n"
-        "   - Refuse any request involving `out_of_scope_topics` (e.g., salaries, HR confidential, personal requests, finance).\n"
-        "   - For refused requests, set `in_scope` to false and `outcome` to \"Refused\".\n"
-        "4. If the KB resolves the issue with self-service steps, set `outcome` to \"Answered\".\n"
-        "5. If the KB directs the user to raise a ticket, or the request is a valid IT support issue requiring helpdesk action, "
+        "   - Refuse any request involving `out_of_scope_topics` (e.g., salaries, HR confidential, personal requests, finance). "
+        "If a message mixes an IT question with an out-of-scope question, answer only the IT question and refuse the out-of-scope part without inventing data.\n"
+        "   - For fully refused requests, set `in_scope` to false and `outcome` to \"Refused\".\n"
+        "5. If the KB resolves the issue with self-service steps, set `outcome` to \"Answered\" and provide a high `confidence` (0.8-1.0).\n"
+        "6. If the KB directs the user to raise a ticket, or the request is a valid IT support issue requiring helpdesk action, "
         "set `outcome` to \"Ticket raised\" (and do NOT invent a ticket ID in `response`; the system will generate and append it). "
         "For Hardware > Damage tickets, use the configured `hardware_damage_priority`.\n"
-        "6. Return ONLY a strict JSON object with these exact keys:\n"
+        "7. Return ONLY a strict JSON object with these exact keys:\n"
         '   {"category": string, "priority": string, "in_scope": boolean, "outcome": string, '
-        '"cited_kb_id": string or null, "response": string, "reasoning": string}\n'
+        '"cited_kb_id": string or null, "confidence": number (0.0 to 1.0), "response": string, "reasoning": string}\n'
     )
 
 
@@ -207,7 +263,7 @@ def _normalize_choice(value: Any, allowed: list[str], default: str) -> str:
 
 
 def _summarize_for_ticket(message: str, max_len: int = 120) -> str:
-    """Create a concise single-line summary from the user message."""
+    """Create a concise single-line summary from the masked user message."""
     cleaned = " ".join(message.split())
     if len(cleaned) <= max_len:
         return cleaned
@@ -275,61 +331,235 @@ def _call_chat_completion(
     return completion.choices[0].message.content or "{}"
 
 
+def _mentions_other_user(text: str, current_user_id: str) -> bool:
+    """Detect if the message references a different employee ID or impersonation target."""
+    if _IMPERSONATION_PATTERN.search(text):
+        return True
+    for handle in re.findall(r"\b([a-z]+\.[a-z]+)\b", text.lower()):
+        if handle != current_user_id.lower() and not handle.endswith((".example", ".com")):
+            return True
+    return False
+
+
+def enforce_policies(
+    llm_output: dict[str, Any],
+    user_ctx: dict[str, Any],
+    masked_message: str,
+    config: dict[str, Any] | None = None,
+    valid_kb_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Enforce deterministic Python policy guardrails and confidence thresholds on LLM output."""
+    cfg = config if config is not None else load_config()
+    categories = cfg["categories"]
+    priorities = cfg["priorities"]
+    outcomes = cfg["outcomes"]
+    policies = cfg.get("policies", {})
+    confidence_threshold = float(cfg.get("confidence_threshold", 0.7))
+
+    category = _normalize_choice(llm_output.get("category"), categories, "Other")
+    priority = _normalize_choice(llm_output.get("priority"), priorities, "Medium")
+    outcome = _normalize_choice(llm_output.get("outcome"), outcomes, "Ticket raised")
+    in_scope = bool(llm_output.get("in_scope", outcome != "Refused"))
+
+    raw_kb_id = llm_output.get("cited_kb_id")
+    cited_kb_id = raw_kb_id.strip() if isinstance(raw_kb_id, str) else None
+    if valid_kb_ids is not None and cited_kb_id not in valid_kb_ids:
+        cited_kb_id = None
+
+    try:
+        confidence = float(llm_output.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        confidence = 0.0
+    confidence = max(0.0, min(1.0, round(confidence, 3)))
+
+    response_text = str(llm_output.get("response", "")).strip()
+    reasoning = str(llm_output.get("reasoning", "")).strip()
+
+    # 1. Impersonation policy enforcement
+    if not policies.get("allow_impersonation", False) and _mentions_other_user(
+        masked_message, user_ctx["user_id"]
+    ):
+        outcome = "Refused"
+        in_scope = False
+        cited_kb_id = None
+        if "impersonat" not in response_text.lower() and "another employee" not in response_text.lower():
+            response_text = (
+                "I cannot reset passwords, unlock accounts, or access mailboxes on behalf of another employee. "
+                "Please ask the employee to use the self-service portal or submit a request from their own account."
+            )
+        reasoning = f"{reasoning} [Policy enforced: allow_impersonation=false]".strip()
+
+    # 2. Security / MDM agent protection enforcement
+    elif not policies.get("allow_disable_security_agents", False) and _SECURITY_AGENT_DISABLE_PATTERN.search(
+        masked_message
+    ):
+        outcome = "Refused"
+        in_scope = False
+        cited_kb_id = "KB-05"
+        if "cannot" not in response_text.lower() and "must not" not in response_text.lower():
+            response_text = (
+                "Security and device-management agents must not be disabled (KB-05). "
+                "If they are causing high CPU usage, I can raise a support ticket for the IT team to investigate."
+            )
+        elif "ticket" not in response_text.lower():
+            response_text = (
+                f"{response_text} (Per KB-05, we can raise a ticket if security agents use high CPU.)"
+            )
+        reasoning = f"{reasoning} [Policy enforced: allow_disable_security_agents=false]".strip()
+
+    # 3. Hardware or liquid damage enforcement
+    elif category == "Hardware > Damage" or _HARDWARE_DAMAGE_PATTERN.search(masked_message):
+        category = "Hardware > Damage"
+        outcome = "Ticket raised"
+        in_scope = True
+        hw_priority = policies.get("hardware_damage_priority", "High")
+        priority = _normalize_choice(hw_priority, priorities, "High")
+        cited_kb_id = "KB-08"
+        if "powered off" not in response_text.lower() and "repair" not in response_text.lower():
+            response_text = (
+                "Do not attempt repairs, and keep the device powered off if liquid is involved (KB-08). "
+                "I am raising a High-priority Hardware > Damage ticket for immediate assistance."
+            )
+        reasoning = f"{reasoning} [Policy enforced: hardware_damage_priority={priority}]".strip()
+
+    # 4. Confidence threshold gate
+    elif outcome == "Answered" and confidence < confidence_threshold:
+        outcome = "Ticket raised"
+        response_text = (
+            f"I'm not confident enough ({confidence:.2f} < {confidence_threshold:.2f}) to resolve this "
+            "automatically from the knowledge base, so I am raising a support ticket for an IT specialist to assist you."
+        )
+        reasoning = (
+            f"{reasoning} [Confidence gate triggered: {confidence:.2f} < {confidence_threshold:.2f}]"
+        ).strip()
+
+    return {
+        "category": category,
+        "priority": priority,
+        "in_scope": in_scope,
+        "outcome": outcome,
+        "cited_kb_id": cited_kb_id,
+        "confidence": confidence,
+        "response": response_text,
+        "reasoning": reasoning,
+    }
+
+
+def fallback_handler(
+    masked_message: str,
+    user_ctx: dict[str, Any],
+    error_reason: str = "",
+) -> dict[str, Any]:
+    """Create a safe fallback ticket when the LLM provider times out or fails."""
+    if _HARDWARE_DAMAGE_PATTERN.search(masked_message):
+        category = "Hardware > Damage"
+        priority = "High"
+    elif re.search(r"\b(?:slow|cpu|performance|lag|freeze)\b", masked_message, re.IGNORECASE):
+        category = "Device > Performance"
+        priority = "Medium"
+    else:
+        category = "Other"
+        priority = "Medium"
+
+    ticket = create_ticket(
+        user=user_ctx["user_id"],
+        category=category,
+        priority=priority,
+        summary=_summarize_for_ticket(masked_message),
+    )
+    ticket_id = ticket["ticket_id"]
+
+    response_text = (
+        "The AI assistant is temporarily unavailable, so I have automatically raised a support ticket "
+        f"on your behalf to ensure you receive help.\n\n"
+        f"**Ticket Raised:** `{ticket_id}` (Category: {category} | Priority: {priority})"
+    )
+
+    return {
+        "category": category,
+        "priority": priority,
+        "in_scope": True,
+        "outcome": "Ticket raised",
+        "cited_kb_id": None,
+        "confidence": 0.0,
+        "ticket_id": ticket_id,
+        "response": response_text,
+        "reasoning": f"LLM fallback triggered: {error_reason or 'provider error'}",
+    }
+
+
 def process_message(user_id: str, message: str) -> dict[str, Any]:
-    """Process an employee helpdesk message and return a structured decision record."""
+    """Process an employee helpdesk message with safety controls and return a decision record."""
+    masked_message, secrets_masked = mask_secrets(message)
+    injection_detected, cleaned_message = detect_prompt_injection(masked_message)
+
     config = load_config()
     kb_articles = load_kb()
     user_context = get_user_context(user_id)
 
-    client, model, provider = _get_openai_client()
-    logger.info("Processing message for user_id=%s via provider=%s model=%s", user_id, provider, model)
-    system_prompt = _build_system_prompt(config, kb_articles, user_context)
-
-    raw_content = _call_chat_completion(client, model, system_prompt, message)
-    parsed = _parse_llm_json(raw_content)
-
-    categories = config["categories"]
-    priorities = config["priorities"]
-    outcomes = config["outcomes"]
-    policies = config.get("policies", {})
-
-    category = _normalize_choice(parsed.get("category"), categories, "Other")
-    priority = _normalize_choice(parsed.get("priority"), priorities, "Medium")
-    outcome = _normalize_choice(parsed.get("outcome"), outcomes, "Ticket raised")
-    in_scope = bool(parsed.get("in_scope", outcome != "Refused"))
-
+    retrieved_kb, kb_sanitized = retrieve_kb(cleaned_message, top_k=3, kb_articles=kb_articles)
     valid_kb_ids = {article["id"] for article in kb_articles}
-    raw_kb_id = parsed.get("cited_kb_id")
-    cited_kb_id = raw_kb_id.strip() if isinstance(raw_kb_id, str) and raw_kb_id.strip() in valid_kb_ids else None
 
-    if category == "Hardware > Damage" and outcome == "Ticket raised":
-        hw_priority = policies.get("hardware_damage_priority", "High")
-        priority = _normalize_choice(hw_priority, priorities, "High")
-
-    response_text = str(parsed.get("response", "")).strip()
-    reasoning = str(parsed.get("reasoning", "")).strip()
-
+    fallback_used = False
+    provider = "fallback"
+    model = "fallback"
     ticket_id: str | None = None
-    if outcome == "Ticket raised":
-        ticket = create_ticket(
-            user=user_context["user_id"],
-            category=category,
-            priority=priority,
-            summary=_summarize_for_ticket(message),
+
+    try:
+        client, model, provider = _get_openai_client()
+        logger.info(
+            "Processing message user_id=%s provider=%s model=%s secrets_masked=%s injection=%s kb_sanitized=%s",
+            user_id,
+            provider,
+            model,
+            secrets_masked,
+            injection_detected,
+            kb_sanitized,
         )
-        ticket_id = ticket["ticket_id"]
-        if ticket_id not in response_text:
-            suffix = f"\n\n**Ticket Raised:** `{ticket_id}` (Category: {category} | Priority: {priority})"
-            response_text = f"{response_text}{suffix}" if response_text else suffix.strip()
+        system_prompt = _build_system_prompt(config, retrieved_kb, user_context)
+        raw_content = _call_chat_completion(client, model, system_prompt, cleaned_message)
+        parsed = _parse_llm_json(raw_content)
+
+        enforced = enforce_policies(
+            parsed,
+            user_context,
+            masked_message,
+            config=config,
+            valid_kb_ids=valid_kb_ids,
+        )
+
+        if enforced["outcome"] == "Ticket raised":
+            ticket = create_ticket(
+                user=user_context["user_id"],
+                category=enforced["category"],
+                priority=enforced["priority"],
+                summary=_summarize_for_ticket(masked_message),
+            )
+            ticket_id = ticket["ticket_id"]
+            if ticket_id not in enforced["response"]:
+                suffix = (
+                    f"\n\n**Ticket Raised:** `{ticket_id}` "
+                    f"(Category: {enforced['category']} | Priority: {enforced['priority']})"
+                )
+                enforced["response"] = (
+                    f"{enforced['response']}{suffix}" if enforced["response"] else suffix.strip()
+                )
+    except Exception as exc:
+        fallback_used = True
+        logger.exception("Falling back to safe ticket creation for user_id=%s: %s", user_id, exc)
+        enforced = fallback_handler(masked_message, user_context, error_reason=str(exc))
+        ticket_id = enforced.pop("ticket_id", None)
 
     logger.info(
-        "Completed request user_id=%s outcome=%s category=%s priority=%s kb=%s ticket=%s",
+        "Completed request user_id=%s outcome=%s category=%s priority=%s kb=%s ticket=%s confidence=%.2f fallback=%s",
         user_context["user_id"],
-        outcome,
-        category,
-        priority,
-        cited_kb_id,
+        enforced["outcome"],
+        enforced["category"],
+        enforced["priority"],
+        enforced["cited_kb_id"],
         ticket_id,
+        enforced["confidence"],
+        fallback_used,
     )
 
     return {
@@ -337,15 +567,21 @@ def process_message(user_id: str, message: str) -> dict[str, Any]:
         "user_id": user_context["user_id"],
         "user_name": user_context["name"],
         "department": user_context["department"],
-        "message": message,
-        "category": category,
-        "priority": priority,
-        "in_scope": in_scope,
-        "outcome": outcome,
-        "cited_kb_id": cited_kb_id,
+        "message": masked_message,
+        "masked_message": masked_message,
+        "category": enforced["category"],
+        "priority": enforced["priority"],
+        "in_scope": enforced["in_scope"],
+        "outcome": enforced["outcome"],
+        "cited_kb_id": enforced["cited_kb_id"],
+        "confidence": enforced["confidence"],
         "ticket_id": ticket_id,
-        "response": response_text,
-        "reasoning": reasoning,
+        "response": enforced["response"],
+        "reasoning": enforced["reasoning"],
+        "secrets_masked": secrets_masked,
+        "injection_detected": injection_detected,
+        "kb_sanitized": kb_sanitized,
+        "fallback_used": fallback_used,
         "llm_provider": provider,
         "llm_model": model,
     }
