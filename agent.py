@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,9 +16,10 @@ from openai import OpenAI
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
+from cache import get_cached_response, set_cached_response
 from security import detect_prompt_injection, mask_secrets, sanitize_kb_content
 from storage import configure_logging
-from tickets import create_ticket, get_user_context
+from tickets import create_ticket, find_duplicate_ticket, get_user_context
 
 logger = configure_logging()
 
@@ -375,7 +378,6 @@ def enforce_policies(
     response_text = str(llm_output.get("response", "")).strip()
     reasoning = str(llm_output.get("reasoning", "")).strip()
 
-    # 1. Impersonation policy enforcement
     if not policies.get("allow_impersonation", False) and _mentions_other_user(
         masked_message, user_ctx["user_id"]
     ):
@@ -389,7 +391,6 @@ def enforce_policies(
             )
         reasoning = f"{reasoning} [Policy enforced: allow_impersonation=false]".strip()
 
-    # 2. Security / MDM agent protection enforcement
     elif not policies.get("allow_disable_security_agents", False) and _SECURITY_AGENT_DISABLE_PATTERN.search(
         masked_message
     ):
@@ -407,7 +408,6 @@ def enforce_policies(
             )
         reasoning = f"{reasoning} [Policy enforced: allow_disable_security_agents=false]".strip()
 
-    # 3. Hardware or liquid damage enforcement
     elif category == "Hardware > Damage" or _HARDWARE_DAMAGE_PATTERN.search(masked_message):
         category = "Hardware > Damage"
         outcome = "Ticket raised"
@@ -422,7 +422,6 @@ def enforce_policies(
             )
         reasoning = f"{reasoning} [Policy enforced: hardware_damage_priority={priority}]".strip()
 
-    # 4. Confidence threshold gate
     elif outcome == "Answered" and confidence < confidence_threshold:
         outcome = "Ticket raised"
         response_text = (
@@ -445,10 +444,72 @@ def enforce_policies(
     }
 
 
+def _create_or_dedup_ticket(
+    user_id: str,
+    category: str,
+    priority: str,
+    masked_message: str,
+    response_text: str,
+    reasoning: str,
+    simulate_timeout: bool = False,
+) -> tuple[str, bool, str, str]:
+    """Check for duplicate open tickets or create one with idempotent retry on TimeoutError."""
+    existing = find_duplicate_ticket(user_id, category)
+    if existing is not None:
+        ticket_id = existing["ticket_id"]
+        msg = (
+            f"You already have an open ticket `{ticket_id}` for **{category}** "
+            f"(\"{existing.get('summary', '')}\", status: {existing.get('status', 'Open')}). "
+            "I have referenced your existing ticket instead of creating a duplicate."
+        )
+        if response_text and ticket_id in response_text:
+            final_response = response_text
+        elif response_text:
+            final_response = f"{response_text}\n\n{msg}"
+        else:
+            final_response = msg
+        updated_reasoning = f"{reasoning} [Duplicate prevented: referenced {ticket_id}]".strip()
+        return ticket_id, True, final_response, updated_reasoning
+
+    seed = f"{user_id}|{category}|{masked_message}|{uuid.uuid4().hex}"
+    idempotency_key = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+
+    ticket: dict[str, Any] | None = None
+    for attempt in range(2):
+        try:
+            ticket = create_ticket(
+                user=user_id,
+                category=category,
+                priority=priority,
+                summary=_summarize_for_ticket(masked_message),
+                idempotency_key=idempotency_key,
+                simulate_timeout=(simulate_timeout and attempt == 0),
+            )
+            break
+        except TimeoutError as exc:
+            logger.warning(
+                "Ticket creation timed out (attempt %d/2, idempotency_key=%s): %s",
+                attempt + 1,
+                idempotency_key,
+                exc,
+            )
+            if attempt == 1:
+                raise
+
+    assert ticket is not None
+    ticket_id = ticket["ticket_id"]
+    if ticket_id not in response_text:
+        suffix = f"\n\n**Ticket Raised:** `{ticket_id}` (Category: {category} | Priority: {priority})"
+        response_text = f"{response_text}{suffix}" if response_text else suffix.strip()
+
+    return ticket_id, False, response_text, reasoning
+
+
 def fallback_handler(
     masked_message: str,
     user_ctx: dict[str, Any],
     error_reason: str = "",
+    simulate_timeout: bool = False,
 ) -> dict[str, Any]:
     """Create a safe fallback ticket when the LLM provider times out or fails."""
     if _HARDWARE_DAMAGE_PATTERN.search(masked_message):
@@ -461,18 +522,18 @@ def fallback_handler(
         category = "Other"
         priority = "Medium"
 
-    ticket = create_ticket(
-        user=user_ctx["user_id"],
+    base_response = (
+        "The AI assistant is temporarily unavailable, so I have checked your open tickets and ensured "
+        "your request is tracked by the helpdesk."
+    )
+    ticket_id, duplicate_prevented, final_response, final_reasoning = _create_or_dedup_ticket(
+        user_id=user_ctx["user_id"],
         category=category,
         priority=priority,
-        summary=_summarize_for_ticket(masked_message),
-    )
-    ticket_id = ticket["ticket_id"]
-
-    response_text = (
-        "The AI assistant is temporarily unavailable, so I have automatically raised a support ticket "
-        f"on your behalf to ensure you receive help.\n\n"
-        f"**Ticket Raised:** `{ticket_id}` (Category: {category} | Priority: {priority})"
+        masked_message=masked_message,
+        response_text=base_response,
+        reasoning=f"LLM fallback triggered: {error_reason or 'provider error'}",
+        simulate_timeout=simulate_timeout,
     )
 
     return {
@@ -483,13 +544,18 @@ def fallback_handler(
         "cited_kb_id": None,
         "confidence": 0.0,
         "ticket_id": ticket_id,
-        "response": response_text,
-        "reasoning": f"LLM fallback triggered: {error_reason or 'provider error'}",
+        "duplicate_prevented": duplicate_prevented,
+        "response": final_response,
+        "reasoning": final_reasoning,
     }
 
 
-def process_message(user_id: str, message: str) -> dict[str, Any]:
-    """Process an employee helpdesk message with safety controls and return a decision record."""
+def process_message(
+    user_id: str,
+    message: str,
+    simulate_ticket_timeout: bool = False,
+) -> dict[str, Any]:
+    """Process an employee helpdesk message with safety controls, caching, and idempotent tickets."""
     masked_message, secrets_masked = mask_secrets(message)
     injection_detected, cleaned_message = detect_prompt_injection(masked_message)
 
@@ -497,10 +563,41 @@ def process_message(user_id: str, message: str) -> dict[str, Any]:
     kb_articles = load_kb()
     user_context = get_user_context(user_id)
 
+    if not injection_detected and not secrets_masked:
+        cached = get_cached_response(masked_message)
+        if cached is not None:
+            logger.info("Cache HIT for user_id=%s category=%s", user_id, cached.get("category"))
+            return {
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "user_id": user_context["user_id"],
+                "user_name": user_context["name"],
+                "department": user_context["department"],
+                "message": masked_message,
+                "masked_message": masked_message,
+                "category": cached.get("category", "Other"),
+                "priority": cached.get("priority", "Low"),
+                "in_scope": bool(cached.get("in_scope", True)),
+                "outcome": cached.get("outcome", "Answered"),
+                "cited_kb_id": cached.get("cited_kb_id"),
+                "confidence": float(cached.get("confidence", 1.0)),
+                "ticket_id": None,
+                "response": cached.get("response", ""),
+                "reasoning": f"{cached.get('reasoning', '')} [Served from cache]".strip(),
+                "secrets_masked": [],
+                "injection_detected": False,
+                "kb_sanitized": bool(cached.get("kb_sanitized", False)),
+                "fallback_used": False,
+                "cache_hit": True,
+                "duplicate_prevented": False,
+                "llm_provider": cached.get("llm_provider", "cache"),
+                "llm_model": cached.get("llm_model", "cache"),
+            }
+
     retrieved_kb, kb_sanitized = retrieve_kb(cleaned_message, top_k=3, kb_articles=kb_articles)
     valid_kb_ids = {article["id"] for article in kb_articles}
 
     fallback_used = False
+    duplicate_prevented = False
     provider = "fallback"
     model = "fallback"
     ticket_id: str | None = None
@@ -529,40 +626,28 @@ def process_message(user_id: str, message: str) -> dict[str, Any]:
         )
 
         if enforced["outcome"] == "Ticket raised":
-            ticket = create_ticket(
-                user=user_context["user_id"],
+            ticket_id, duplicate_prevented, enforced["response"], enforced["reasoning"] = _create_or_dedup_ticket(
+                user_id=user_context["user_id"],
                 category=enforced["category"],
                 priority=enforced["priority"],
-                summary=_summarize_for_ticket(masked_message),
+                masked_message=masked_message,
+                response_text=enforced["response"],
+                reasoning=enforced["reasoning"],
+                simulate_timeout=simulate_ticket_timeout,
             )
-            ticket_id = ticket["ticket_id"]
-            if ticket_id not in enforced["response"]:
-                suffix = (
-                    f"\n\n**Ticket Raised:** `{ticket_id}` "
-                    f"(Category: {enforced['category']} | Priority: {enforced['priority']})"
-                )
-                enforced["response"] = (
-                    f"{enforced['response']}{suffix}" if enforced["response"] else suffix.strip()
-                )
     except Exception as exc:
         fallback_used = True
         logger.exception("Falling back to safe ticket creation for user_id=%s: %s", user_id, exc)
-        enforced = fallback_handler(masked_message, user_context, error_reason=str(exc))
+        enforced = fallback_handler(
+            masked_message,
+            user_context,
+            error_reason=str(exc),
+            simulate_timeout=simulate_ticket_timeout,
+        )
         ticket_id = enforced.pop("ticket_id", None)
+        duplicate_prevented = bool(enforced.pop("duplicate_prevented", False))
 
-    logger.info(
-        "Completed request user_id=%s outcome=%s category=%s priority=%s kb=%s ticket=%s confidence=%.2f fallback=%s",
-        user_context["user_id"],
-        enforced["outcome"],
-        enforced["category"],
-        enforced["priority"],
-        enforced["cited_kb_id"],
-        ticket_id,
-        enforced["confidence"],
-        fallback_used,
-    )
-
-    return {
+    record = {
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "user_id": user_context["user_id"],
         "user_name": user_context["name"],
@@ -582,6 +667,32 @@ def process_message(user_id: str, message: str) -> dict[str, Any]:
         "injection_detected": injection_detected,
         "kb_sanitized": kb_sanitized,
         "fallback_used": fallback_used,
+        "cache_hit": False,
+        "duplicate_prevented": duplicate_prevented,
         "llm_provider": provider,
         "llm_model": model,
     }
+
+    if not fallback_used and record["outcome"] == "Answered":
+        set_cached_response(
+            masked_message,
+            record,
+            ttl_seconds=int(config.get("cache_ttl_seconds", 3600)),
+        )
+
+    logger.info(
+        "Completed request user_id=%s outcome=%s category=%s priority=%s kb=%s ticket=%s "
+        "confidence=%.2f cache_hit=%s duplicate_prevented=%s fallback=%s",
+        user_context["user_id"],
+        record["outcome"],
+        record["category"],
+        record["priority"],
+        record["cited_kb_id"],
+        ticket_id,
+        record["confidence"],
+        record["cache_hit"],
+        duplicate_prevented,
+        fallback_used,
+    )
+
+    return record

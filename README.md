@@ -8,12 +8,12 @@ An intelligent IT Helpdesk AI Assistant built with externalized policies, knowle
 - `data/kb.json` — IT Helpdesk knowledge base articles
 - `data/mock_db.json` — Mock employee directory and open tickets
 - `security.py` — Input/KB sanitization and policy guardrails
-- `tickets.py` — Ticket creation and deduplication
-- `cache.py` — Response caching with TTL
-- `agent.py` — Core LLM agent pipeline
-- `storage.py` — Conversation and event persistence
-- `eval.py` — Automated evaluation suite
-- `app.py` — Streamlit chat and dashboard UI
+- `tickets.py` — Ticket creation, duplicate prevention, and idempotent retries
+- `cache.py` — File-backed response cache with TTL (`cache.json`), designed with a minimal `get_cached_response` / `set_cached_response` / `clear_cache` interface that swaps cleanly to Redis (`SETEX`) in production
+- `agent.py` — Core LLM agent pipeline with RAG retrieval, policy enforcement, and fallback
+- `storage.py` — Conversation logging, override audit trail, and debug logging
+- `eval.py` — Automated 12-scenario evaluation suite
+- `app.py` — Streamlit chat and Helpdesk Lead Dashboard UI
 
 ## Setup
 

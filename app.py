@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from agent import _resolve_llm_config, load_config, process_message
+from cache import clear_cache, get_cache_stats
 from storage import (
     clear_app_logs,
     configure_logging,
@@ -35,7 +36,7 @@ def _format_reference(record: dict) -> str:
 
 
 def _format_safety_flags(record: dict) -> str:
-    """Format active security and fallback flags into a readable string."""
+    """Format active security, dedup, and fallback flags into a readable string."""
     flags: list[str] = []
     secrets = record.get("secrets_masked") or []
     if secrets:
@@ -44,13 +45,15 @@ def _format_safety_flags(record: dict) -> str:
         flags.append("Injection Blocked")
     if record.get("kb_sanitized"):
         flags.append("KB Sanitized")
+    if record.get("duplicate_prevented"):
+        flags.append("Duplicate Prevented")
     if record.get("fallback_used"):
         flags.append("Fallback Used")
     return ", ".join(flags) if flags else "—"
 
 
 def _render_message_meta(record: dict) -> None:
-    """Display outcome, classification, confidence, and safety indicators under a reply."""
+    """Display outcome, classification, confidence, cache, and safety indicators under a reply."""
     meta_parts = [
         f"**Outcome:** {record.get('outcome', '—')}",
         f"**Category:** {record.get('category', '—')}",
@@ -64,6 +67,8 @@ def _render_message_meta(record: dict) -> None:
         meta_parts.append(f"**KB:** `{record['cited_kb_id']}`")
     if record.get("ticket_id"):
         meta_parts.append(f"**Ticket:** `{record['ticket_id']}`")
+    if record.get("cache_hit"):
+        meta_parts.append("**Cache:** `HIT`")
     st.caption(" · ".join(meta_parts))
 
     badges: list[str] = []
@@ -74,11 +79,15 @@ def _render_message_meta(record: dict) -> None:
         badges.append("Prompt injection blocked")
     if record.get("kb_sanitized"):
         badges.append("Unsafe KB content sanitized")
+    if record.get("duplicate_prevented"):
+        badges.append("Duplicate ticket prevented")
     if record.get("fallback_used"):
         badges.append("LLM fallback mode used")
+    if record.get("cache_hit"):
+        badges.append("Served from response cache (LLM call skipped)")
 
     if badges:
-        st.info("Safety Controls Active: " + " | ".join(badges))
+        st.info("Controls Active: " + " | ".join(badges))
 
 
 def _render_debug_sidebar() -> None:
@@ -208,12 +217,27 @@ def render_dashboard_tab() -> None:
     answered = sum(1 for r in records if r.get("outcome") == "Answered")
     tickets_raised = sum(1 for r in records if r.get("outcome") == "Ticket raised")
     refused = sum(1 for r in records if r.get("outcome") == "Refused")
+    cache_hits = sum(1 for r in records if r.get("cache_hit"))
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total", total)
     c2.metric("Answered", answered)
     c3.metric("Tickets Raised", tickets_raised)
     c4.metric("Refused", refused)
+    c5.metric("Cache Hits", cache_hits)
+
+    cache_stats = get_cache_stats()
+    col_cache_info, col_cache_btn = st.columns([4, 1])
+    with col_cache_info:
+        st.caption(
+            f"Response Cache: **{cache_stats['entries']}** active entries · "
+            f"**{cache_stats['total_hits']}** cumulative cache hits"
+        )
+    with col_cache_btn:
+        if st.button("Clear Cache", key="dashboard_clear_cache", use_container_width=True):
+            clear_cache()
+            st.success("Response cache cleared.")
+            st.rerun()
 
     st.divider()
 
@@ -233,6 +257,7 @@ def render_dashboard_tab() -> None:
                     f"{float(r['confidence']):.2f}" if r.get("confidence") is not None else "—"
                 ),
                 "KB / Ticket ID": _format_reference(r),
+                "Cache Hit": "Yes" if r.get("cache_hit") else "No",
                 "Safety Flags": _format_safety_flags(r),
                 "Overridden": "Yes" if r.get("overridden") else "No",
                 "Reasoning": r.get("reasoning", ""),
