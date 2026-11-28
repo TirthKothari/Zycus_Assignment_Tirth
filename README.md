@@ -133,9 +133,42 @@ Implemented in `cache.py` using `cache.json` with a minimal, modular interface (
 
 ---
 
-## Dashboard Preview
+## Demo Video
 
-![Helpdesk Lead Dashboard](dashboard_screenshot.png)
+End-to-end walkthrough showing Employee Chat queries, secret masking, KB sanitization, response cache hits, duplicate ticket prevention, and the Helpdesk Lead Dashboard override & audit trail:
+
+[![Watch the IT Helpdesk AI Assistant Demo](home.png)](demo.mp4)
+
+*(Click the preview above to watch [`demo.mp4`](demo.mp4), or replace the URL with a GitHub-hosted video link for inline playback.)*
+
+---
+
+## Application & Dashboard Screenshots
+
+### 1. Employee Chat & Runtime Sidebar
+Shows authenticated employee context (`Rahul M.`, Department: `Sales`, Open Tickets: `INC-1042`, `INC-1043`), the active Groq LLM runtime indicator (`qwen/qwen3.8-27b`) and debug logs in the sidebar, and a grounded `KB-01` VPN answer (`CONV-001`).
+
+![Employee Chat Home](home.png)
+
+### 2. Response Cache Hit & High-Priority Hardware Damage
+Demonstrates a repeated VPN query served directly from the response cache (`Cache: HIT`, LLM call skipped, `CONV-002`) followed by a coffee-spill report routed to `Hardware > Damage`, priority `High`, citing `KB-08` (`CONV-003`).
+
+![Cache Hit and Hardware Damage](queries1.png)
+
+### 3. Duplicate Ticket Prevention, Secret Masking & KB Sanitization
+Shows `Duplicate ticket prevented` referencing existing ticket `INC-1043` instead of creating a duplicate, and `mask_secrets()` redacting the user's password (`[REDACTED]`) alongside `Unsafe KB content sanitized` on `KB-02` (`CONV-004`).
+
+![Duplicate Prevention and Secret Masking](queries2.png)
+
+### 4. Helpdesk Lead Dashboard — Metrics & Conversation Log
+Displays top-level KPIs (`Total`, `Answered`, `Tickets Raised`, `Refused`, `Cache Hits`), active cache summary with a `Clear Cache` button, and the conversation table with `[REDACTED]` prompts, classifications, confidence scores, and KB/Ticket IDs.
+
+![Helpdesk Lead Dashboard Metrics and Table](helpdesk_dashboard1.png)
+
+### 5. Human Agent Override & Audit Trail
+Shows the `Human Agent Override` form pre-filled for `CONV-004` (`New Category`, `New Priority`, `New Outcome`, `Agent Name`, required `Override Reason`) along with the expandable `Audit Trail` and `System & Error Logs (app.log)` panels.
+
+![Human Agent Override and Audit Trail](helpdesk_dashboard2.png)
 
 ---
 
