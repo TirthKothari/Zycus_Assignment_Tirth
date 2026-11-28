@@ -102,7 +102,7 @@ Implemented in `cache.py` using `cache.json` with a minimal, modular interface (
 - `agent.py` — Multi-provider LLM client, TF-IDF RAG retrieval, policy enforcement, and outage fallback
 - `storage.py` — `CONV-XXX` JSONL persistence, human override audit trail, and `app.log` debugging setup
 - `eval.py` — Automated 12-scenario evaluation suite (`--scenario`, `--list`, `--write`)
-- `eval_output.txt` / `agent_outp.txt` — Summary and detailed per-scenario evaluation outputs
+- `eval_output.txt` — Summary table, pass/fail constraints, and detailed per-scenario evaluation outputs (`12/12 PASS`)
 - `app.py` — Streamlit **Employee Chat**, **Helpdesk Lead Dashboard**, and **Runtime & Debug Logs** sidebar
 - `AI_LOG.md` — Log of key prompts and AI mistakes/fixes
 

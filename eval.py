@@ -19,7 +19,6 @@ import tickets
 
 BASE_DIR = Path(__file__).resolve().parent
 EVAL_OUTPUT_PATH = BASE_DIR / "eval_output.txt"
-AGENT_OUTPUT_PATH = BASE_DIR / "agent_outp.txt"
 
 
 @dataclass(frozen=True)
@@ -338,7 +337,7 @@ def _format_table(results: list[dict[str, Any]]) -> str:
 
 
 def _format_detailed_report(results: list[dict[str, Any]], summary_table: str) -> str:
-    """Format full per-scenario inputs, pass/fail constraints, and agent outputs for agent_outp.txt."""
+    """Format summary table, pass/fail constraints, and full per-scenario outputs for eval_output.txt."""
     sections = [
         "=== IT Helpdesk AI Evaluation Summary ===",
         summary_table.rstrip(),
@@ -371,7 +370,6 @@ def run_eval(
     output_path: Path | None = EVAL_OUTPUT_PATH,
     scenario_numbers: list[int] | None = None,
     verbose: bool = False,
-    detailed_output_path: Path | None = AGENT_OUTPUT_PATH,
 ) -> tuple[list[dict[str, Any]], str]:
     """Run selected (or all 12) scenarios against isolated temp copies of mock_db.json and cache.json."""
     selected = SCENARIOS
@@ -464,9 +462,7 @@ def run_eval(
 
     report = _format_table(results)
     if output_path is not None:
-        output_path.write_text(report, encoding="utf-8")
-    if detailed_output_path is not None:
-        detailed_output_path.write_text(_format_detailed_report(results, report), encoding="utf-8")
+        output_path.write_text(_format_detailed_report(results, report), encoding="utf-8")
     return results, report
 
 
@@ -514,13 +510,11 @@ if __name__ == "__main__":
     else:
         selected_nums = [*args.scenarios, *args.flag_scenarios] or None
         out_file = EVAL_OUTPUT_PATH if (selected_nums is None or args.write) else None
-        detailed_file = AGENT_OUTPUT_PATH if (selected_nums is None or args.write) else None
         verbose_mode = bool(args.verbose or selected_nums is not None)
         _, summary = run_eval(
             output_path=out_file,
             scenario_numbers=selected_nums,
             verbose=verbose_mode,
-            detailed_output_path=detailed_file,
         )
         print()
         print(summary)
