@@ -1,3 +1,5 @@
+
+
 # IT Helpdesk AI Assistant
 
 An enterprise IT Helpdesk AI Assistant designed to balance fast, grounded Knowledge Base (KB) deflection with deterministic AI safety guardrails, externalized policies, human-in-the-loop auditability, and production resilience.
@@ -137,9 +139,7 @@ Implemented in `cache.py` using `cache.json` with a minimal, modular interface (
 
 End-to-end walkthrough showing Employee Chat queries, secret masking, KB sanitization, response cache hits, duplicate ticket prevention, and the Helpdesk Lead Dashboard override & audit trail:
 
-[![Watch the IT Helpdesk AI Assistant Demo](home.png)](demo.mp4)
-
-*(Click the preview above to watch [`demo.mp4`](demo.mp4), or replace the URL with a GitHub-hosted video link for inline playback.)*
+https://github.com/user-attachments/assets/5e0b0e47-c0f4-4cbc-bf0a-64bfc61cf0e3
 
 ---
 
