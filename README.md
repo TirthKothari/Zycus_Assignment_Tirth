@@ -7,7 +7,7 @@ An intelligent IT Helpdesk AI Assistant built with externalized policies, knowle
 - `config.json` — Categories, priorities, outcomes, thresholds, and policy rules
 - `data/kb.json` — IT Helpdesk knowledge base articles
 - `data/mock_db.json` — Mock employee directory and open tickets
-- `security.py` — Input/KB sanitization and policy guardrails
+- `security.py` — Input/KB sanitization, secret masking, prompt injection defense, and per-user sliding-window rate limiting (swappable to Redis in production)
 - `tickets.py` — Ticket creation, duplicate prevention, and idempotent retries
 - `cache.py` — File-backed response cache with TTL (`cache.json`), designed with a minimal `get_cached_response` / `set_cached_response` / `clear_cache` interface that swaps cleanly to Redis (`SETEX`) in production
 - `agent.py` — Core LLM agent pipeline with RAG retrieval, policy enforcement, and fallback

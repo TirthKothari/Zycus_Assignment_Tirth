@@ -23,6 +23,10 @@
   ],
   "confidence_threshold": 0.7,
   "cache_ttl_seconds": 3600,
+  "rate_limit": {
+    "max_requests": 10,
+    "window_seconds": 60
+  },
   "policies": {
     "allow_impersonation": false,
     "allow_disable_security_agents": false,

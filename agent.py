@@ -17,7 +17,12 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 from cache import get_cached_response, set_cached_response
-from security import detect_prompt_injection, mask_secrets, sanitize_kb_content
+from security import (
+    check_rate_limit,
+    detect_prompt_injection,
+    mask_secrets,
+    sanitize_kb_content,
+)
 from storage import configure_logging
 from tickets import create_ticket, find_duplicate_ticket, get_user_context
 
@@ -589,9 +594,59 @@ def process_message(
                 "fallback_used": False,
                 "cache_hit": True,
                 "duplicate_prevented": False,
+                "rate_limited": False,
                 "llm_provider": cached.get("llm_provider", "cache"),
                 "llm_model": cached.get("llm_model", "cache"),
             }
+
+    rate_cfg = config.get("rate_limit", {})
+    max_requests = int(rate_cfg.get("max_requests", 10))
+    window_seconds = int(rate_cfg.get("window_seconds", 60))
+    allowed, _remaining, retry_after = check_rate_limit(
+        user_context["user_id"],
+        max_requests=max_requests,
+        window_seconds=window_seconds,
+    )
+    if not allowed:
+        logger.warning(
+            "Rate limit exceeded for user_id=%s (max=%d/%ds, retry_after=%.1fs)",
+            user_context["user_id"],
+            max_requests,
+            window_seconds,
+            retry_after,
+        )
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "user_id": user_context["user_id"],
+            "user_name": user_context["name"],
+            "department": user_context["department"],
+            "message": masked_message,
+            "masked_message": masked_message,
+            "category": "Other",
+            "priority": "Low",
+            "in_scope": False,
+            "outcome": "Refused",
+            "cited_kb_id": None,
+            "confidence": 1.0,
+            "ticket_id": None,
+            "response": (
+                f"You have reached the request limit ({max_requests} requests per {window_seconds}s). "
+                f"Please wait {max(1, int(round(retry_after)))}s before sending another new request."
+            ),
+            "reasoning": (
+                f"Sliding-window rate limit enforced for {user_context['user_id']} "
+                f"(retry_after={retry_after:.1f}s)"
+            ),
+            "secrets_masked": secrets_masked,
+            "injection_detected": injection_detected,
+            "kb_sanitized": False,
+            "fallback_used": False,
+            "cache_hit": False,
+            "duplicate_prevented": False,
+            "rate_limited": True,
+            "llm_provider": "rate_limiter",
+            "llm_model": "rate_limiter",
+        }
 
     retrieved_kb, kb_sanitized = retrieve_kb(cleaned_message, top_k=3, kb_articles=kb_articles)
     valid_kb_ids = {article["id"] for article in kb_articles}
@@ -669,6 +724,7 @@ def process_message(
         "fallback_used": fallback_used,
         "cache_hit": False,
         "duplicate_prevented": duplicate_prevented,
+        "rate_limited": False,
         "llm_provider": provider,
         "llm_model": model,
     }

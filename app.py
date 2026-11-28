@@ -47,6 +47,8 @@ def _format_safety_flags(record: dict) -> str:
         flags.append("KB Sanitized")
     if record.get("duplicate_prevented"):
         flags.append("Duplicate Prevented")
+    if record.get("rate_limited"):
+        flags.append("Rate Limited")
     if record.get("fallback_used"):
         flags.append("Fallback Used")
     return ", ".join(flags) if flags else "—"
@@ -81,6 +83,8 @@ def _render_message_meta(record: dict) -> None:
         badges.append("Unsafe KB content sanitized")
     if record.get("duplicate_prevented"):
         badges.append("Duplicate ticket prevented")
+    if record.get("rate_limited"):
+        badges.append("Per-user rate limit enforced")
     if record.get("fallback_used"):
         badges.append("LLM fallback mode used")
     if record.get("cache_hit"):

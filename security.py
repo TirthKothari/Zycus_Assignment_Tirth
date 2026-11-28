@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
+from collections import defaultdict, deque
 from typing import Any
 
 _PASSWORD_PATTERN = re.compile(
@@ -133,3 +136,43 @@ def sanitize_kb_content(article: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
     cleaned_article["content"] = " ".join(sanitized_sentences)
     return cleaned_article, was_sanitized
+
+
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+
+
+def check_rate_limit(
+    user_id: str,
+    max_requests: int = 10,
+    window_seconds: int = 60,
+    now: float | None = None,
+) -> tuple[bool, int, float]:
+    """Enforce a per-user sliding-window rate limit; return (allowed, remaining, retry_after_s)."""
+    if max_requests <= 0 or window_seconds <= 0:
+        return True, max_requests, 0.0
+
+    current_time = time.monotonic() if now is None else float(now)
+    cutoff = current_time - window_seconds
+
+    with _RATE_LIMIT_LOCK:
+        bucket = _RATE_LIMIT_BUCKETS[user_id]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+
+        if len(bucket) >= max_requests:
+            retry_after = max(0.0, round(window_seconds - (current_time - bucket[0]), 2))
+            return False, 0, retry_after
+
+        bucket.append(current_time)
+        remaining = max(0, max_requests - len(bucket))
+        return True, remaining, 0.0
+
+
+def reset_rate_limits(user_id: str | None = None) -> None:
+    """Reset sliding-window rate-limit state for one user or all users."""
+    with _RATE_LIMIT_LOCK:
+        if user_id is None:
+            _RATE_LIMIT_BUCKETS.clear()
+        else:
+            _RATE_LIMIT_BUCKETS.pop(user_id, None)
